@@ -4510,6 +4510,221 @@ class ArmorCodeClient:
         return payload.get("data", payload)
 
     # ------------------------------------------------------------------
+    # Tool Mappings
+    # ------------------------------------------------------------------
+    #
+    # A *mapping* ("tool configuration" / "integration") links one external
+    # project in a security tool (e.g. a Checkmarx One project) to an
+    # ArmorCode product (group) + sub-product (subgroup). The generic
+    # methods work for any pull-type tool exposed under
+    # ``/user/tools/generic/configurations``; the ``*_checkmarx_one_*``
+    # methods are convenience wrappers for Checkmarx One.
+
+    TOOL_CHECKMARX_ONE = "Checkmarx One"
+
+    def get_tool_mappings(self, tool_name, *, page_size=100):
+        """List every mapping (integration) configured for a security tool.
+
+        Uses ``POST /user/tools/generic/configurations/{tool_name}`` and
+        pages until exhausted.
+
+        Args:
+            tool_name: Display name of the tool, e.g. ``"Checkmarx One"``.
+                       NOTE: the display name is required; the tool id
+                       (``CHECKMARX_ONE``) returns an empty list.
+            page_size: Rows per request.
+
+        Returns:
+            list[dict]: Mapping rows with ``id``, ``login_id``,
+            ``product_name``, ``product_id``, ``sub_product_name``,
+            ``sub_product_id``, ``environment``, ``projectId``,
+            ``projectName``, ``operationalStatus``, ``suspended``,
+            ``frequency``, ``frequencyUnit``, ``scanStatus``, etc.
+        """
+        from urllib.parse import quote
+        url = f"{self.base_url}/user/tools/generic/configurations/{quote(tool_name)}"
+        rows, page = [], 0
+        while True:
+            resp = self._session.post(
+                url,
+                json={"page": page, "size": page_size, "filters": {}},
+                timeout=self._timeout,
+            )
+            resp.raise_for_status()
+            batch = resp.json().get("configurations", [])
+            rows.extend(batch)
+            if len(batch) < page_size:
+                return rows
+            page += 1
+
+    def list_tool_projects(self, tool_name, login_id, *, name=None, page=None):
+        """List external projects available from a tool login.
+
+        Uses ``GET /user/tools/generic/configurations/{tool_name}/project``.
+        The unfiltered call returns only 50 projects per page; pass
+        ``name`` to filter by project name or ``page`` to walk pages.
+        (The ``project`` query param is a different lookup — it fetches
+        branches — so do not use it for name search.)
+
+        Args:
+            tool_name: Tool display name, e.g. ``"Checkmarx One"``.
+            login_id: Tool login (connection) id.
+            name: Optional project-name filter.
+            page: Optional 0-based page number.
+
+        Returns:
+            list[dict]: Projects with ``id`` and ``name`` (plus tool-specific
+            ``otherProperties``).
+        """
+        from urllib.parse import quote
+        params = {"login_id": login_id}
+        if name is not None:
+            params["name"] = name
+        if page is not None:
+            params["page"] = page
+        resp = self._session.get(
+            f"{self.base_url}/user/tools/generic/configurations/{quote(tool_name)}/project",
+            params=params,
+            timeout=max(self._timeout, 300),
+        )
+        resp.raise_for_status()
+        return resp.json().get("projects", [])
+
+    def add_tool_mappings(self, mappings):
+        """Create one or more tool mappings in a single request.
+
+        ``POST /user/tools/generic/configurations`` with a JSON array.
+
+        Args:
+            mappings: list[dict]. Each item needs ``tool_name``,
+                ``login_id``, ``toolType`` (``"PULL"``), ``projectId``,
+                ``projectName``, ``product_name``, ``sub_product_name`` and
+                ``environment``; ``frequency`` / ``frequencyUnit`` (and
+                ``branch`` for tools that support it) are optional. The
+                product and sub-product must already exist.
+
+        Returns:
+            str: Server message, e.g. ``"Configurations added Successfully"``.
+        """
+        resp = self._session.post(
+            f"{self.base_url}/user/tools/generic/configurations",
+            json=list(mappings),
+            timeout=max(self._timeout, 600),
+        )
+        resp.raise_for_status()
+        return resp.text
+
+    def get_checkmarx_one_mappings(self):
+        """List all Checkmarx One project mappings.
+
+        Returns:
+            list[dict]: See :meth:`get_tool_mappings`.
+        """
+        return self.get_tool_mappings(self.TOOL_CHECKMARX_ONE)
+
+    def _checkmarx_one_login_id(self, login_id=None, existing=None):
+        """Return the Checkmarx One login id, inferring it when not given."""
+        if login_id is not None:
+            return login_id
+        existing = self.get_checkmarx_one_mappings() if existing is None else existing
+        ids = {m["login_id"] for m in existing if m.get("login_id") is not None}
+        if len(ids) != 1:
+            raise ValueError(
+                "Cannot infer the Checkmarx One login id "
+                f"({len(ids)} found); pass login_id explicitly."
+            )
+        return ids.pop()
+
+    def add_checkmarx_one_mappings(self, rows, *, login_id=None,
+                                   environment="Production", frequency=2,
+                                   frequency_unit="DAYS", branch=None,
+                                   skip_existing=True, batch_size=20,
+                                   dry_run=False):
+        """Map Checkmarx One projects to ArmorCode groups/subgroups in bulk.
+
+        Resolves each Checkmarx One project id by exact name, skips
+        projects that are already mapped, then creates the rest in
+        batches. Stops at the first failed batch.
+
+        Args:
+            rows: Iterable of ``(project_name, product_name, sub_product_name)``
+                  tuples or dicts with ``project_name``, ``product_name``,
+                  ``sub_product_name``. Product and sub-product must exist.
+            login_id: Checkmarx One login id. Inferred from existing
+                      mappings when exactly one login exists.
+            environment: Environment name (default ``"Production"``).
+            frequency / frequency_unit: Scan pull schedule (default every
+                      2 DAYS, matching the existing mappings).
+            branch: Optional branch, for tenants with Checkmarx One scan
+                    filters enabled.
+            skip_existing: Skip projects that already have a mapping.
+            batch_size: Mappings per create request.
+            dry_run: Resolve and validate only; create nothing.
+
+        Returns:
+            dict: ``{"planned": [...], "created": n, "skipped": [names],
+            "unresolved": [(name, matches)]}``. ``planned`` holds the
+            request bodies (created unless ``dry_run``).
+        """
+        existing = self.get_checkmarx_one_mappings()
+        login_id = self._checkmarx_one_login_id(login_id, existing)
+        mapped = {m["projectName"] for m in existing}
+
+        planned, skipped, unresolved = [], [], []
+        for row in rows:
+            if isinstance(row, dict):
+                project, product, sub = (row["project_name"], row["product_name"],
+                                         row["sub_product_name"])
+            else:
+                project, product, sub = row
+            if skip_existing and project in mapped:
+                skipped.append(project)
+                continue
+            matches = [p for p in self.list_tool_projects(
+                self.TOOL_CHECKMARX_ONE, login_id, name=project) if p["name"] == project]
+            if len(matches) != 1:
+                unresolved.append((project, len(matches)))
+                continue
+            body = {
+                "tool_name": self.TOOL_CHECKMARX_ONE,
+                "login_id": login_id,
+                "toolType": "PULL",
+                "projectId": matches[0]["id"],
+                "projectName": project,
+                "product_name": product,
+                "sub_product_name": sub,
+                "environment": environment,
+                "frequency": frequency,
+                "frequencyUnit": frequency_unit,
+            }
+            if branch:
+                body["branch"] = branch
+            planned.append(body)
+
+        created = 0
+        if not dry_run:
+            for i in range(0, len(planned), batch_size):
+                chunk = planned[i:i + batch_size]
+                self.add_tool_mappings(chunk)
+                created += len(chunk)
+                time.sleep(2)
+        return {"planned": planned, "created": created,
+                "skipped": skipped, "unresolved": unresolved}
+
+    def add_checkmarx_one_mapping(self, project_name, product_name,
+                                  sub_product_name, **kwargs):
+        """Map a single Checkmarx One project to a group/subgroup.
+
+        Thin wrapper over :meth:`add_checkmarx_one_mappings`; accepts the
+        same keyword arguments.
+
+        Returns:
+            dict: Same shape as :meth:`add_checkmarx_one_mappings`.
+        """
+        return self.add_checkmarx_one_mappings(
+            [(project_name, product_name, sub_product_name)], **kwargs)
+
+    # ------------------------------------------------------------------
     # API Discovery
     # ------------------------------------------------------------------
 

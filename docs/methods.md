@@ -331,6 +331,35 @@ nulled.
 | `get_tools()` | Configured scanners (SAST, DAST, SCA, etc.) |
 | `get_integration_tools()` | Integrations (Jira, GitHub, ServiceNow, etc.) |
 
+## Tool Mappings
+
+A *mapping* links one external project in a security tool to an ArmorCode group (product) + subgroup (sub-product). Product and sub-product must already exist.
+
+| Method | Description |
+|--------|-------------|
+| `get_tool_mappings(tool_name, page_size)` | All mappings for a tool (`POST /user/tools/generic/configurations/{tool_name}`, auto-paged). Use the display name (`"Checkmarx One"`); the id `CHECKMARX_ONE` returns an empty list |
+| `list_tool_projects(tool_name, login_id, name, page)` | External projects available from a tool login. Unfiltered returns 50/page; `name=` filters by project name |
+| `add_tool_mappings(mappings)` | Create mappings from a list of request dicts (`POST /user/tools/generic/configurations`, body is a JSON array) |
+| `get_checkmarx_one_mappings()` | All Checkmarx One mappings |
+| `add_checkmarx_one_mapping(project_name, product_name, sub_product_name, **kw)` | Map one Checkmarx One project; resolves the project id by exact name, skips if already mapped |
+| `add_checkmarx_one_mappings(rows, login_id, environment, frequency, frequency_unit, branch, skip_existing, batch_size, dry_run)` | Bulk map from `(project_name, product_name, sub_product_name)` rows. Infers `login_id` when the tenant has one login. Defaults: `Production`, every 2 `DAYS`, batches of 20, stops at the first failed batch. `dry_run=True` resolves and validates without creating. Returns `{planned, created, skipped, unresolved}` |
+
+```python
+from armorcode import ArmorCodeClient
+ac = ArmorCodeClient.from_env("env")
+
+# one project
+ac.add_checkmarx_one_mapping("MyProject", "Group1", "Group1_Code")
+
+# many, with a dry run first
+rows = [("ProjA", "Group1", "Group1_Code"), ("ProjB", "Group1", "Group1_Code")]
+plan = ac.add_checkmarx_one_mappings(rows, dry_run=True)
+print(plan["unresolved"])            # names that do not match exactly one project
+ac.add_checkmarx_one_mappings(rows)  # create
+```
+
+Request body per mapping (what the UI sends): `tool_name`, `login_id`, `toolType: "PULL"`, `projectId`, `projectName`, `product_name`, `sub_product_name`, `environment`, optional `frequency`, `frequencyUnit`, `branch`.
+
 ## Runbooks
 
 | Method | Description |
